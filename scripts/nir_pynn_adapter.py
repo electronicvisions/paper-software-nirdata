@@ -5,104 +5,78 @@ from typing import Any
 
 import numpy as np
 import nir
+from nir import (NIRGraphData, NIRNodeData, EventData, TimeGriddedData)
 
 
-# ---------------------------------------------------------------------------
+# ============================================================================
 # Configuration
-# ---------------------------------------------------------------------------
+# ============================================================================
 
 @dataclass
 class ConversionConfig:
     """
     Configuration for NIR -> PyNN conversion.
-
-    Parameters
-    ----------
-    pynn:
-        Imported PyNN backend, e.g.
-
-            from pyNN import nest
-            config = ConversionConfig(pynn=nest)
-
-    cell_type:
-        Standard PyNN cell type used for NIR CubaLIF nodes.
-
-        The default, IF_curr_exp, is the closest standard PyNN
-        representation of CubaLIF.
-
-    time_scale:
-        Conversion factor from NIR seconds to PyNN milliseconds.
-
-    resistance_scale:
-        Conversion factor for the NIR resistance parameter to MOhm.
-
-        The default assumes that the numerical NIR resistance value
-        is already expressed in MOhm.
-
-    population_prefix:
-        Optional prefix for generated PyNN population labels.
     """
 
     pynn: Any
 
+    # Standard PyNN cell type used for CubaLIF.
     cell_type: str = "IF_curr_exp"
 
+    # NIR seconds -> PyNN milliseconds.
     time_scale: float = 1000.0
 
+    # NIR resistance -> MOhm.
     resistance_scale: float = 1.0
 
+    # Optional PyNN population-label prefix.
     population_prefix: str = ""
 
 
-# ---------------------------------------------------------------------------
-# Result
-# ---------------------------------------------------------------------------
+# ============================================================================
+# Converted network
+# ============================================================================
 
 @dataclass
 class PyNNNetwork:
     """
-    Result of NIR -> PyNN conversion.
+    PyNN representation of an NIRGraph.
 
-    inputs:
-        NIR Input name -> PyNN SpikeSourceArray Population
+    `config` is retained so data conversion uses exactly the same
+    conversion settings as graph conversion.
 
-    populations:
-        NIR CubaLIF name -> PyNN neuron Population
+    `populations` contains every actual PyNN Population created for
+    an NIR Input or CubaLIF node.
 
-    projections:
-        '<NIR synapse name>:exc' -> excitatory PyNN Projection
-        '<NIR synapse name>:inh' -> inhibitory PyNN Projection
+    `inputs` and `outputs` provide convenient subsets.
 
-    outputs:
-        NIR Output name -> PyNN Population producing that output
-
-    node_to_pynn:
-        Mapping from NIR node names to their PyNN representation.
-
-        Input and CubaLIF nodes map to PyNN Populations.
-        Linear/Affine nodes map to their corresponding source population
-        for convenience.
+    Linear/Affine nodes are represented by `projections`.
     """
 
-    inputs: dict[str, Any] = field(default_factory=dict)
+    config: ConversionConfig
 
-    populations: dict[str, Any] = field(default_factory=dict)
+    populations: dict[str, Any] = field(
+        default_factory=dict
+    )
 
-    projections: dict[str, Any] = field(default_factory=dict)
+    inputs: dict[str, Any] = field(
+        default_factory=dict
+    )
 
-    outputs: dict[str, Any] = field(default_factory=dict)
+    outputs: dict[str, Any] = field(
+        default_factory=dict
+    )
 
-    node_to_pynn: dict[str, Any] = field(default_factory=dict)
+    projections: dict[str, Any] = field(
+        default_factory=dict
+    )
 
 
-# ---------------------------------------------------------------------------
-# General utilities
-# ---------------------------------------------------------------------------
+# ============================================================================
+# Utilities
+# ============================================================================
 
 def _array(value) -> np.ndarray:
-    """
-    Convert numpy / torch-like values to numpy arrays.
-    """
     if hasattr(value, "detach"):
         value = value.detach().cpu().numpy()
 
@@ -110,9 +84,6 @@ def _array(value) -> np.ndarray:
 
 
 def _scalar(value):
-    """
-    Return a Python scalar for a one-element array, otherwise the array.
-    """
     value = _array(value)
 
     if value.size == 1:
@@ -121,19 +92,16 @@ def _scalar(value):
     return value
 
 
-def _time_to_ms(value, config: ConversionConfig):
-    """
-    Convert NIR seconds -> PyNN milliseconds.
-    """
+def _time_to_pynn(
+    value,
+    config: ConversionConfig,
+):
     return _scalar(
         _array(value) * config.time_scale
     )
 
 
 def _voltage_to_mv(value):
-    """
-    Convert NIR volts -> PyNN millivolts.
-    """
     return _scalar(
         _array(value) * 1000.0
     )
@@ -143,95 +111,67 @@ def _resistance_to_mohm(
     value,
     config: ConversionConfig,
 ):
-    """
-    Convert NIR resistance -> MOhm.
-
-    By default this is a no-op numerically because the adapter assumes
-    NIR's resistance parameter is expressed in MOhm.
-    """
     return _scalar(
         _array(value) * config.resistance_scale
     )
 
 
-def _node_size(node, attribute: str) -> int:
-    """
-    Extract a flattened population size from an NIR shape attribute.
-    """
-    value = _array(
+def _node_size(
+    node,
+    attribute: str,
+) -> int:
+    shape = _array(
         getattr(node, attribute)["input"]
     ).astype(int)
 
-    if value.size == 0:
+    if shape.size == 0:
         raise ValueError(
-            f"{type(node).__name__}.{attribute} has an empty shape."
+            f"{type(node).__name__}.{attribute} is empty."
         )
 
-    return int(np.prod(value))
+    return int(np.prod(shape))
 
-
-# ---------------------------------------------------------------------------
-# NIR node classification
-# ---------------------------------------------------------------------------
 
 def _is_weight_node(node) -> bool:
-    """
-    Return True for NIR nodes represented as PyNN projections.
-    """
     return isinstance(
         node,
         (nir.Linear, nir.Affine),
     )
 
 
-# ---------------------------------------------------------------------------
-# CubaLIF -> PyNN conversion
-# ---------------------------------------------------------------------------
+# ============================================================================
+# CubaLIF
+# ============================================================================
 
 def _cubalif_parameters(
     node: nir.CubaLIF,
     config: ConversionConfig,
 ) -> dict[str, Any]:
     """
-    Convert NIR CubaLIF parameters to a standard PyNN LIF model.
+    Convert NIR CubaLIF parameters to standard PyNN parameters.
 
-    NIR:
-        tau_mem       seconds
-        tau_syn       seconds
-        r             MOhm
-        v_leak        volts
-        v_reset       volts
-        v_threshold   volts
+    Assumes:
 
-    PyNN IF_curr_exp:
-        tau_m         ms
-        tau_syn_E     ms
-        tau_syn_I     ms
-        cm            nF
-        v_rest        mV
-        v_reset       mV
-        v_thresh      mV
+        NIR time       = seconds
+        NIR voltage    = volts
+        NIR resistance = MOhm
 
-    The membrane capacitance is derived from:
+    and:
 
-        tau_m = R * C
-
-    with:
-
-        tau_m : ms
-        R     : MOhm
-        C     : nF
+        PyNN time       = milliseconds
+        PyNN voltage    = millivolts
+        PyNN capacitance = nF
     """
 
     tau_m = _array(
-        _time_to_ms(
+        _time_to_pynn(
             node.tau_mem,
             config,
         )
     )
 
     tau_syn = _array(
-        _time_to_ms(
+        _time_to_pynn(
             node.tau_syn,
             config,
         )
@@ -249,7 +189,7 @@ def _cubalif_parameters(
             "CubaLIF resistance must be positive."
         )
 
-    # ms = MOhm * nF
+    # tau_m [ms] = R [MOhm] * C [nF]
     capacitance = tau_m / resistance
 
     return {
@@ -267,10 +207,6 @@ def _make_cubalif_cell(
     node: nir.CubaLIF,
     config: ConversionConfig,
 ):
-    """
-    Construct the configured standard PyNN cell type for a CubaLIF node.
-    """
-
     try:
         cell_type = getattr(
             config.pynn,
@@ -278,8 +214,8 @@ def _make_cubalif_cell(
         )
     except AttributeError as exc:
         raise ValueError(
-            f"PyNN backend {config.pynn!r} does not provide "
-            f"standard cell type {config.cell_type!r}."
+            f"PyNN backend does not provide "
+            f"{config.cell_type!r}."
         ) from exc
 
     supported = {
@@ -291,35 +227,27 @@ def _make_cubalif_cell(
 
     if config.cell_type not in supported:
         raise ValueError(
-            f"Unsupported CubaLIF target cell type "
+            f"Unsupported CubaLIF cell type "
             f"{config.cell_type!r}. "
-            f"Expected one of {sorted(supported)}."
+            f"Supported types: {sorted(supported)}"
         )
 
-    parameters = _cubalif_parameters(
-        node,
-        config,
-    )
-
     return cell_type(
-        **parameters
+        **_cubalif_parameters(
+            node,
+            config,
+        )
     )
 
 
-# ---------------------------------------------------------------------------
-# Linear / Affine handling
-# ---------------------------------------------------------------------------
+# ============================================================================
+# Linear / Affine
+# ============================================================================
 
 def _validate_affine(
     name: str,
     node: nir.Affine,
 ):
-    """
-    Validate the no-bias restriction.
-
-    Affine is allowed only when it has no bias or a zero bias.
-    """
-
     bias = getattr(
         node,
         "bias",
@@ -334,7 +262,7 @@ def _validate_affine(
     if np.any(bias != 0):
         raise ValueError(
             f"Affine node {name!r} has a non-zero bias. "
-            "This NIR -> PyNN adapter does not support biases."
+            "Only bias-free Linear/Affine nodes are supported."
         )
 
 
@@ -342,26 +270,15 @@ def _weight_matrix(
     name: str,
     node,
 ) -> np.ndarray:
-    """
-    Extract and validate a Linear/Affine weight matrix.
-
-    NIR convention:
-
-        W[post_neuron, pre_neuron]
-    """
-
     if isinstance(node, nir.Affine):
         _validate_affine(
             name,
             node,
         )
 
-    if not isinstance(
-        node,
-        (nir.Linear, nir.Affine),
-    ):
+    if not _is_weight_node(node):
         raise TypeError(
-            f"Node {name!r} is not a Linear or Affine node."
+            f"Node {name!r} is not Linear/Affine."
         )
 
     weight = _array(
@@ -370,16 +287,58 @@ def _weight_matrix(
 
     if weight.ndim != 2:
         raise ValueError(
-            f"{type(node).__name__} node {name!r} must have a "
-            f"2-D weight matrix, got shape {weight.shape}."
+            f"{type(node).__name__} node {name!r} "
+            f"must have a 2-D weight matrix, "
+            f"got {weight.shape}."
         )
 
     return weight
 
 
-# ---------------------------------------------------------------------------
-# PyNN Projection construction
-# ---------------------------------------------------------------------------
+# ============================================================================
+# Graph topology
+# ============================================================================
+
+def _build_adjacency(
+    graph: nir.NIRGraph,
+):
+    predecessors = {
+        name: []
+        for name in graph.nodes
+    }
+
+    successors = {
+        name: []
+        for name in graph.nodes
+    }
+
+    for edge in graph.edges:
+        if len(edge) != 2:
+            raise ValueError(
+                f"Invalid NIR edge: {edge!r}"
+            )
+
+        source, target = edge
+
+        if source not in graph.nodes:
+            raise ValueError(
+                f"Unknown source node {source!r}."
+            )
+
+        if target not in graph.nodes:
+            raise ValueError(
+                f"Unknown target node {target!r}."
+            )
+
+        successors[source].append(target)
+        predecessors[target].append(source)
+
+    return predecessors, successors
+
+
+# ============================================================================
+# PyNN projections
+# ============================================================================
 
 def _make_projection(
     config: ConversionConfig,
@@ -390,17 +349,11 @@ def _make_projection(
     label: str,
 ):
     """
-    Construct one PyNN StaticSynapse projection.
+    Construct a zero-delay StaticSynapse projection.
 
-    The NIR matrix is:
+    NIR matrix convention:
 
-        W[post, pre]
-
-    whereas FromListConnector expects:
-
-        (pre, post, weight)
-
-    Delay is always exactly zero as required by the conversion.
+        weights[post, pre]
     """
 
     post_indices, pre_indices = np.nonzero(
@@ -421,8 +374,7 @@ def _make_projection(
                 ]
             ),
         )
-        for post_index, pre_index
-        in zip(
+        for post_index, pre_index in zip(
             post_indices,
             pre_indices,
         )
@@ -433,13 +385,11 @@ def _make_projection(
         column_names=("weight",),
     )
 
-    synapse = config.pynn.StaticSynapse()
-
     return config.pynn.Projection(
         pre,
         post,
         connector,
-        synapse_type=synapse,
+        synapse_type=config.pynn.StaticSynapse(),
         receptor_type=receptor_type,
         label=label,
     )
@@ -452,15 +402,6 @@ def _convert_weight_node(
     post,
     config: ConversionConfig,
 ):
-    """
-    Convert one NIR Linear/Affine node into:
-
-        positive weights -> excitatory Projection
-        negative weights -> inhibitory Projection
-
-    Both projections use StaticSynapse(delay=0).
-    """
-
     weight = _weight_matrix(
         name,
         node,
@@ -473,118 +414,60 @@ def _convert_weight_node(
 
     if weight.shape != expected_shape:
         raise ValueError(
-            f"{type(node).__name__} node {name!r} has weight "
-            f"shape {weight.shape}, but the connected PyNN "
-            f"populations require shape {expected_shape} "
-            f"(post={len(post)}, pre={len(pre)})."
+            f"{type(node).__name__} node {name!r} has "
+            f"weight shape {weight.shape}, but connected "
+            f"populations require {expected_shape}."
         )
 
-    # Positive NIR weights are excitatory.
-    excitatory_weights = np.maximum(
+    positive = np.maximum(
         weight,
         0.0,
     )
 
-    # Negative NIR weights become positive magnitudes on the
-    # inhibitory PyNN receptor.
-    inhibitory_weights = np.maximum(
+    negative = np.maximum(
         -weight,
         0.0,
     )
 
     projections = {}
 
-    excitatory = _make_projection(
+    projection = _make_projection(
         config=config,
         pre=pre,
         post=post,
-        weights=excitatory_weights,
+        weights=positive,
         receptor_type="excitatory",
         label=f"{name}:exc",
     )
 
-    if excitatory is not None:
-        projections["excitatory"] = excitatory
+    if projection is not None:
+        projections["exc"] = projection
 
-    inhibitory = _make_projection(
+    projection = _make_projection(
         config=config,
         pre=pre,
         post=post,
-        weights=inhibitory_weights,
+        weights=negative,
         receptor_type="inhibitory",
         label=f"{name}:inh",
     )
 
-    if inhibitory is not None:
-        projections["inhibitory"] = inhibitory
+    if projection is not None:
+        projections["inh"] = projection
 
     return projections
 
 
-# ---------------------------------------------------------------------------
-# Graph topology
-# ---------------------------------------------------------------------------
-
-def _build_adjacency(
-    graph: nir.NIRGraph,
-):
-    """
-    Construct predecessor/successor lists from the NIR graph.
-    """
-
-    nodes = graph.nodes
-
-    predecessors = {
-        name: []
-        for name in nodes
-    }
-
-    successors = {
-        name: []
-        for name in nodes
-    }
-
-    for edge in graph.edges:
-        if len(edge) != 2:
-            raise ValueError(
-                f"Invalid NIR edge: {edge!r}"
-            )
-
-        source, target = edge
-
-        if source not in nodes:
-            raise ValueError(
-                f"NIR edge references unknown source "
-                f"node {source!r}."
-            )
-
-        if target not in nodes:
-            raise ValueError(
-                f"NIR edge references unknown target "
-                f"node {target!r}."
-            )
-
-        successors[source].append(
-            target
-        )
-
-        predecessors[target].append(
-            source
-        )
-
-    return predecessors, successors
-
-
-# ---------------------------------------------------------------------------
-# Main adapter
-# ---------------------------------------------------------------------------
+# ============================================================================
+# NIRGraph -> PyNN
+# ============================================================================
 
 def from_nir(
     graph: nir.NIRGraph,
     config: ConversionConfig,
 ) -> PyNNNetwork:
     """
-    Convert an NIRGraph to a PyNN network.
+    Convert an NIRGraph into a PyNNNetwork.
 
     Supported NIR nodes:
 
@@ -594,26 +477,14 @@ def from_nir(
         Affine
         Output
 
-    Structural assumptions:
+    Linear/Affine constraints:
 
-    * Linear/Affine has exactly one incoming edge.
-    * Linear/Affine has exactly one outgoing edge.
-    * Affine has no non-zero bias.
-    * Synaptic delay is always zero.
-    * Linear/Affine weights may be signed.
-    * Signed weights are split into separate excitatory and
-      inhibitory projections.
-    * Recurrence is allowed between neuron populations.
+        * exactly one incoming edge
+        * exactly one outgoing edge
+        * no non-zero bias
 
-    For example, this is supported:
-
-        Input -> Linear -> LIF -> Linear -> LIF -> Output
-                            ^               |
-                            |               |
-                            +---- Linear <-+
-
-    provided every Linear/Affine node itself has exactly one
-    predecessor and one successor.
+    Recurrent connections are supported because the pre- and post-
+    populations may be identical.
     """
 
     if not isinstance(
@@ -624,30 +495,22 @@ def from_nir(
             f"Expected nir.NIRGraph, got {type(graph)!r}."
         )
 
-    result = PyNNNetwork()
+    network = PyNNNetwork(
+        config=config
+    )
 
     predecessors, successors = _build_adjacency(
         graph
     )
 
     # ------------------------------------------------------------------
-    # Pass 1:
-    #
-    # Create all populations.
-    #
-    # Linear/Affine nodes do not create populations.
+    # Create all actual PyNN populations.
     # ------------------------------------------------------------------
 
     for name, node in graph.nodes.items():
 
-        # --------------------------------------------------------------
-        # Input
-        # --------------------------------------------------------------
+        if isinstance(node, nir.Input):
 
-        if isinstance(
-            node,
-            nir.Input,
-        ):
             size = _node_size(
                 node,
                 "input_type",
@@ -661,56 +524,34 @@ def from_nir(
                 ),
             )
 
-            result.inputs[name] = population
-            result.node_to_pynn[name] = population
+            network.populations[name] = population
+            network.inputs[name] = population
 
-        # --------------------------------------------------------------
-        # CubaLIF
-        # --------------------------------------------------------------
+        elif isinstance(node, nir.CubaLIF):
 
-        elif isinstance(
-            node,
-            nir.CubaLIF,
-        ):
-            v_leak = _array(
-                node.v_leak
-            ).reshape(-1)
-
-            size = len(v_leak)
-
-            cell = _make_cubalif_cell(
-                node,
-                config,
+            size = len(
+                _array(
+                    node.v_leak
+                ).reshape(-1)
             )
 
             population = config.pynn.Population(
                 size,
-                cell,
+                _make_cubalif_cell(
+                    node,
+                    config,
+                ),
                 label=(
                     f"{config.population_prefix}{name}"
                 ),
             )
 
-            result.populations[name] = population
-            result.node_to_pynn[name] = population
-
-        # --------------------------------------------------------------
-        # Linear/Affine
-        # --------------------------------------------------------------
+            network.populations[name] = population
 
         elif _is_weight_node(node):
-            # Converted into projections in pass 2.
             continue
 
-        # --------------------------------------------------------------
-        # Output
-        # --------------------------------------------------------------
-
-        elif isinstance(
-            node,
-            nir.Output,
-        ):
-            # Resolved after all populations have been created.
+        elif isinstance(node, nir.Output):
             continue
 
         else:
@@ -721,8 +562,6 @@ def from_nir(
             )
 
     # ------------------------------------------------------------------
-    # Pass 2:
-    #
     # Convert Linear/Affine nodes into projections.
     # ------------------------------------------------------------------
 
@@ -734,7 +573,6 @@ def from_nir(
         incoming = predecessors[name]
         outgoing = successors[name]
 
-        # Your topology constraint.
         if len(incoming) != 1:
             raise ValueError(
                 f"{type(node).__name__} node {name!r} has "
@@ -752,49 +590,32 @@ def from_nir(
         pre_name = incoming[0]
         post_name = outgoing[0]
 
-        if pre_name not in result.node_to_pynn:
+        if pre_name not in network.populations:
             raise ValueError(
-                f"{type(node).__name__} node {name!r}: "
-                f"predecessor {pre_name!r} does not resolve "
-                "to a PyNN population."
+                f"{name!r}: predecessor {pre_name!r} "
+                "does not resolve to a population."
             )
 
-        if post_name not in result.node_to_pynn:
+        if post_name not in network.populations:
             raise ValueError(
-                f"{type(node).__name__} node {name!r}: "
-                f"successor {post_name!r} does not resolve "
-                "to a PyNN population."
+                f"{name!r}: successor {post_name!r} "
+                "does not resolve to a population."
             )
-
-        pre = result.node_to_pynn[
-            pre_name
-        ]
-
-        post = result.node_to_pynn[
-            post_name
-        ]
 
         projections = _convert_weight_node(
             name=name,
             node=node,
-            pre=pre,
-            post=post,
+            pre=network.populations[pre_name],
+            post=network.populations[post_name],
             config=config,
         )
 
-        # Store projections using:
-        #
-        #     <node>:exc
-        #     <node>:inh
-
         for kind, projection in projections.items():
-            result.projections[
+            network.projections[
                 f"{name}:{kind}"
             ] = projection
 
     # ------------------------------------------------------------------
-    # Pass 3:
-    #
     # Resolve Output nodes.
     # ------------------------------------------------------------------
 
@@ -815,307 +636,414 @@ def from_nir(
                 "exactly one is required."
             )
 
-        source_name = incoming[0]
+        source = incoming[0]
 
-        if source_name not in result.node_to_pynn:
+        if source not in network.populations:
             raise ValueError(
-                f"Output node {name!r}: source "
-                f"{source_name!r} does not resolve to "
-                "a PyNN population."
+                f"Output node {name!r}: source {source!r} "
+                "does not resolve to a population."
             )
 
-        result.outputs[name] = result.node_to_pynn[
-            source_name
+        network.outputs[name] = (
+            network.populations[source]
+        )
+
+    # ------------------------------------------------------------------
+    # Automatically record spikes from every actual population.
+    #
+    # This includes:
+    #
+    #   * Input / SpikeSourceArray populations
+    #   * CubaLIF populations
+    #
+    # Linear/Affine nodes have no population and therefore nothing
+    # to record.
+    # ------------------------------------------------------------------
+
+    for population in network.populations.values():
+        population.record("spikes")
+
+    return network
+
+
+# ============================================================================
+# NIRData -> PyNN
+# ============================================================================
+
+def _event_to_spike_times(
+    event,
+    population_size: int,
+    config: ConversionConfig,
+):
+    """
+    Convert an NIR event representation into PyNN spike-time lists.
+
+    Returns:
+
+        [
+            [times for neuron 0],
+            [times for neuron 1],
+            ...
         ]
+    """
+
+    idx = _array(
+        event.idx
+    ).reshape(-1)
+
+    time = _array(
+        event.time
+    ).reshape(-1)
+
+    if idx.shape != time.shape:
+        raise ValueError(
+            "EventData.idx and EventData.time must have "
+            "the same shape."
+        )
+
+    if np.any(idx < 0) or np.any(
+        idx >= population_size
+    ):
+        raise ValueError(
+            "NIR event contains a neuron index outside "
+            f"[0, {population_size})."
+        )
+
+    result = [
+        []
+        for _ in range(population_size)
+    ]
+
+    for neuron, timestamp in zip(
+        idx,
+        time,
+    ):
+        result[int(neuron)].append(
+            float(timestamp)
+            * config.time_scale
+        )
 
     return result
 
 
+def _time_gridded_to_spike_times(
+    data,
+    population_size: int,
+    config: ConversionConfig,
+):
+    """
+    Convert a time-gridded NIR observable into PyNN spike times.
 
-from collections.abc import Mapping
+    The NIRData accessor is responsible for normalizing the underlying
+    representation. The adapter therefore only consumes the returned
+    time-gridded data.
+    """
 
-#from nir import (
-#    NIRGraphData,
-#    NIRNodeData,
-#    EventData,
-#    TimeGriddedData,
-#)
-#
-## ---------------------------------------------------------------------------
-## NIRData -> PyNN input data
-## ---------------------------------------------------------------------------
-#
-#def _get_spike_observable(node_data: NIRNodeData):
-#    """
-#    Extract the 'spikes' observable from an NIRNodeData object.
-#    """
-#    observables = node_data.observables
-#
-#    if "spikes" not in observables:
-#        raise ValueError(
-#            "Input NIRNodeData does not contain a 'spikes' observable."
-#        )
-#
-#    return observables["spikes"]
-#
-#
-#def _event_data_to_spike_times(
-#    data: EventData,
-#    population_size: int,
-#    config: ConversionConfig,
-#) -> list[list[float]]:
-#    """
-#    Convert single-sample EventData into PyNN SpikeSourceArray format.
-#
-#    NIR EventData stores:
-#
-#        idx  - neuron indices
-#        time - spike times in seconds
-#
-#    PyNN SpikeSourceArray expects:
-#
-#        [
-#            [times for neuron 0],
-#            [times for neuron 1],
-#            ...
-#        ]
-#
-#    with times in milliseconds.
-#    """
-#
-#    idx = _array(data.idx).reshape(-1)
-#    time = _array(data.time).reshape(-1)
-#
-#    if idx.shape != time.shape:
-#        raise ValueError(
-#            "EventData.idx and EventData.time must have the same shape."
-#        )
-#
-#    if np.any(idx < 0) or np.any(idx >= population_size):
-#        raise ValueError(
-#            "EventData contains a neuron index outside the input "
-#            f"population range [0, {population_size})."
-#        )
-#
-#    spike_times = [
-#        []
-#        for _ in range(population_size)
-#    ]
-#
-#    time_ms = time * config.time_scale
-#
-#    for neuron_index, spike_time in zip(idx, time_ms):
-#        spike_times[int(neuron_index)].append(
-#            float(spike_time)
-#        )
-#
-#    return spike_times
-#
-#
-#def _time_gridded_to_spike_times(
-#    data: TimeGriddedData,
-#    population_size: int,
-#    config: ConversionConfig,
-#) -> list[list[float]]:
-#    """
-#    Convert single-sample binary TimeGriddedData into PyNN
-#    SpikeSourceArray format.
-#
-#    NIR TimeGriddedData has shape:
-#
-#        (n_samples, n_time_steps, n_neurons)
-#
-#    The caller guarantees that n_samples == 1.
-#
-#    A spike at time step k is assigned time:
-#
-#        k * dt
-#
-#    where dt is in seconds.
-#    """
-#
-#    values = _array(data.data)
-#
-#    if values.ndim != 3:
-#        raise ValueError(
-#            "TimeGriddedData.data must have shape "
-#            "(n_samples, n_time_steps, n_neurons), "
-#            f"got {values.shape}."
-#        )
-#
-#    if values.shape[0] != 1:
-#        raise ValueError(
-#            "from_nir_data() only supports a single batch entry; "
-#            f"got {values.shape[0]} samples."
-#        )
-#
-#    _, n_time_steps, n_neurons = values.shape
-#
-#    if n_neurons != population_size:
-#        raise ValueError(
-#            "TimeGriddedData neuron dimension does not match the "
-#            f"input population: data has {n_neurons}, "
-#            f"population has {population_size}."
-#        )
-#
-#    dt = float(
-#        _array(data.dt).reshape(-1)[0]
-#    )
-#
-#    if dt <= 0:
-#        raise ValueError(
-#            f"TimeGriddedData.dt must be positive, got {dt}."
-#        )
-#
-#    spike_times = [
-#        []
-#        for _ in range(population_size)
-#    ]
-#
-#    # The single batch entry.
-#    sample = values[0]
-#
-#    # Find all non-zero entries.
-#    time_indices, neuron_indices = np.nonzero(
-#        sample
-#    )
-#
-#    for time_index, neuron_index in zip(
-#        time_indices,
-#        neuron_indices,
-#    ):
-#        # Binary spike data should contain 0/1 values.
-#        # Treat any non-zero value as a spike.
-#        if sample[time_index, neuron_index] != 0:
-#            spike_time_ms = (
-#                float(time_index) * dt * config.time_scale
-#            )
-#
-#            spike_times[int(neuron_index)].append(
-#                spike_time_ms
-#            )
-#
-#    return spike_times
-#
-#
-#def _nir_node_data_to_spike_times(
-#    node_data: NIRNodeData,
-#    population_size: int,
-#    config: ConversionConfig,
-#):
-#    """
-#    Convert the spikes observable of an NIR input node to
-#    SpikeSourceArray spike-time lists.
-#    """
-#
-#    data = _get_spike_observable(
-#        node_data
-#    )
-#
-#    if isinstance(data, EventData):
-#        return _event_data_to_spike_times(
-#            data,
-#            population_size,
-#            config,
-#        )
-#
-#    if isinstance(data, TimeGriddedData):
-#        return _time_gridded_to_spike_times(
-#            data,
-#            population_size,
-#            config,
-#        )
-#
-#    raise TypeError(
-#        "Unsupported spike data type for PyNN input conversion: "
-#        f"{type(data).__name__}. Expected EventData or "
-#        "TimeGriddedData."
-#    )
-#
-#
-#def from_nir_data(
-#    nir_data: NIRGraphData,
-#    network: PyNNNetwork,
-#    config: ConversionConfig,
-#):
-#    """
-#    Set PyNN input SpikeSourceArray populations from NIRGraphData.
-#
-#    Only a single batch entry is supported.
-#
-#    For every NIR Input node, the method looks up the corresponding
-#    'spikes' observable in NIRGraphData and sets the spike times of
-#    the corresponding PyNN SpikeSourceArray population.
-#
-#    Spike times are converted from seconds (NIR) to milliseconds
-#    (PyNN).
-#
-#    Parameters
-#    ----------
-#    nir_data:
-#        NIRGraphData containing the input spike data.
-#
-#    network:
-#        Result returned by from_nir().
-#
-#    config:
-#        Same ConversionConfig used for from_nir().
-#
-#    Returns
-#    -------
-#    PyNNNetwork
-#        The same network object, after its input spike sources have
-#        been populated.
-#    """
-#
-#    if not isinstance(
-#        nir_data,
-#        NIRGraphData,
-#    ):
-#        raise TypeError(
-#            f"nir_data must be an NIRGraphData, "
-#            f"got {type(nir_data)!r}."
-#        )
-#
-#    if not isinstance(
-#        network,
-#        PyNNNetwork,
-#    ):
-#        raise TypeError(
-#            f"network must be a PyNNNetwork, "
-#            f"got {type(network)!r}."
-#        )
-#
-#    # NIRGraphData represents one batch of graph data, but its individual
-#    # observables can themselves have a batch dimension depending on their
-#    # representation. EventData is inherently one event stream, whereas
-#    # TimeGriddedData explicitly exposes n_samples.
-#    #
-#    # Validate TimeGriddedData in its conversion helper.
-#
-#    for name, population in network.inputs.items():
-#
-#        if name not in nir_data.nodes:
-#            raise ValueError(
-#                f"NIRGraphData contains no data for input node "
-#                f"{name!r}."
-#            )
-#
-#        node_data = nir_data.nodes[name]
-#
-#        spike_times = _nir_node_data_to_spike_times(
-#            node_data=node_data,
-#            population_size=len(population),
-#            config=config,
-#        )
-#
-#        population.set(
-#            spike_times=spike_times
-#        )
-#
-#    return network
+    values = _array(
+        data.data
+    )
+
+    if values.ndim != 3:
+        raise ValueError(
+            "Expected a single-batch time-gridded observable "
+            "with three dimensions."
+        )
+
+    # Expected normalized ordering:
+    #
+    #     time, batch, neuron
+    #
+    n_time, batch_size, n_neuron = values.shape
+
+    if batch_size != 1:
+        raise ValueError(
+            "from_nir_data() only supports one batch entry; "
+            f"got {batch_size}."
+        )
+
+    if n_neuron != population_size:
+        raise ValueError(
+            f"Time-gridded neuron dimension is {n_neuron}, "
+            f"but population size is {population_size}."
+        )
+
+    dt = float(
+        _array(
+            data.dt
+        ).reshape(-1)[0]
+    )
+
+    if dt <= 0:
+        raise ValueError(
+            f"Time-gridded dt must be positive, got {dt}."
+        )
+
+    result = [
+        []
+        for _ in range(population_size)
+    ]
+
+    sample = values[:, 0, :]
+
+    time_indices, neuron_indices = np.nonzero(
+        sample
+    )
+
+    for time_index, neuron_index in zip(
+        time_indices,
+        neuron_indices,
+    ):
+        if sample[
+            time_index,
+            neuron_index
+        ] != 0:
+            result[int(neuron_index)].append(
+                float(time_index)
+                * dt
+                * config.time_scale
+            )
+
+    return result
 
 
+def _node_data_to_spike_times(
+    node_data,
+    population_size: int,
+    config: ConversionConfig,
+):
+    """
+    Use the proposed NIRData interface rather than inspecting the
+    concrete observable representation.
+
+    Prefer events because they map directly to SpikeSourceArray.
+    """
+
+    event = node_data["spikes"].get_event(None)
+
+    return _event_to_spike_times(
+        event,
+        population_size,
+        config,
+    )
+
+    #try:
+    #    data = node_data.get_time_gridded()
+    #except (
+    #    TypeError,
+    #    ValueError,
+    #    NotImplementedError,
+    #) as exc:
+    #    raise ValueError(
+    #        "Input node data cannot be represented as either "
+    #        "event or time-gridded data."
+    #    ) from exc
+
+    #return _time_gridded_to_spike_times(
+    #    data,
+    #    population_size,
+    #    config,
+    #)
+
+
+def from_nir_data(
+    nir_data,
+    network: PyNNNetwork,
+) -> PyNNNetwork:
+    """
+    Populate all NIR Input populations from NIRData.
+
+    The input data must contain exactly one batch entry.
+
+    The conversion configuration is taken from `network.config`.
+    """
+
+    if not isinstance(
+        network,
+        PyNNNetwork,
+    ):
+        raise TypeError(
+            f"network must be a PyNNNetwork, "
+            f"got {type(network)!r}."
+        )
+
+    for name, population in network.inputs.items():
+
+        # The proposed NIRData interface exposes node data by name.
+        try:
+            node_data = nir_data[name]
+        except (
+            KeyError,
+            TypeError,
+            IndexError,
+        ):
+            try:
+                node_data = nir_data.nodes[name]
+            except (
+                KeyError,
+                TypeError,
+                AttributeError,
+            ) as exc:
+                raise ValueError(
+                    f"NIRData contains no data for "
+                    f"input node {name!r}."
+                ) from exc
+
+        spike_times = _node_data_to_spike_times(
+            node_data,
+            len(population),
+            network.config,
+        )
+
+        population.set(
+            spike_times=spike_times
+        )
+
+    return network
+
+
+# ============================================================================
+# PyNN -> NIRData
+# ============================================================================
+
+def _recorded_spikes(
+    population,
+):
+    """
+    Extract recorded spikes from a PyNN population.
+
+    Returns:
+
+        indices, times_ms
+    """
+
+    data = population.get_data(
+        variables=["spikes"]
+    )
+
+    if not data.segments:
+        return (
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.float64),
+        )
+
+    segment = data.segments[-1]
+
+    indices = []
+    times = []
+
+    for neuron_index, spike_train in enumerate(
+        segment.spiketrains
+    ):
+        try:
+            values = (
+                spike_train
+                .rescale("ms")
+                .magnitude
+            )
+        except AttributeError:
+            values = np.asarray(
+                spike_train,
+                dtype=float,
+            )
+
+        values = np.asarray(
+            values,
+            dtype=float,
+        ).reshape(-1)
+
+        indices.extend(
+            [neuron_index] * len(values)
+        )
+
+        times.extend(
+            values.tolist()
+        )
+
+    return (
+        np.asarray(
+            indices,
+            dtype=np.int64,
+        ),
+        np.asarray(
+            times,
+            dtype=np.float64,
+        ),
+    )
+
+
+def _population_to_event_data(
+    population,
+    config: ConversionConfig,
+):
+    """
+    Convert PyNN recorded spikes into NIR event data.
+
+    PyNN -> NIR:
+
+        ms -> seconds
+    """
+
+    indices, times_ms = _recorded_spikes(
+        population
+    )
+
+    times_s = (
+        times_ms / config.time_scale
+    )
+
+    return nir.EventData(
+        idx=indices,
+        time=times_s,
+        n_neurons = len(population),
+        t_max = config.pynn.get_current_time() / config.time_scale
+    )
+
+
+def to_nir_data(
+    network: PyNNNetwork,
+):
+    """
+    Convert recorded spikes from every population to NIRData.
+
+    Every actual population created by from_nir() is included:
+
+        Input
+        CubaLIF
+
+    Linear/Affine nodes do not produce observables and therefore are
+    not included.
+
+    Returns a single NIRData object keyed by the original NIR node
+    names.
+    """
+
+    if not isinstance(
+        network,
+        PyNNNetwork,
+    ):
+        raise TypeError(
+            f"network must be a PyNNNetwork, "
+            f"got {type(network)!r}."
+        )
+
+    nodes = {}
+
+    for name, population in network.populations.items():
+
+        spikes = _population_to_event_data(
+            population,
+            network.config,
+        )
+
+        nodes[name] = nir.NIRNodeData(
+            observables={
+                "spikes": spikes,
+            }
+        )
+
+    return nir.NIRGraphData(
+        nodes=nodes
+    )
 
 
 import nir
@@ -1168,24 +1096,14 @@ network = from_nir(
 )
 
 
-#nid_data = NIRData(
-#    nodes={"input": NIRNodeData(spikes=EventData(idx=[[0, 1, 3, 5]], time=[[0.1, 0.2, 0.3, 0.4]]))})
-#
-#from_nir_data(
-#    nir_data,
-#    network,
-#    config,
-#)
+nir_data = NIRGraphData(
+    nodes={"input": NIRNodeData({"spikes": EventData(idx=np.array([[0, 1, 3, 5]]), time=np.array([[0.1, 0.2, 0.3, 0.4]]), n_neurons=12, t_max=20.)})})
 
-# Output population
-output_population = network.outputs["output"]
-output_population.record("spikes")
+from_nir_data(
+    nir_data,
+    network
+)
 
 nest.run(20.0)
 
-print(output_population.get_data("spikes").segments[-1].spiketrains)
-
-# Generated projections are available individually:
-#
-# network.projections["linear_0:exc"]
-# network.projections["linear_0:inh"]
+outputs = to_nir_data(network)
