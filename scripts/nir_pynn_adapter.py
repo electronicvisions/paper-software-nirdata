@@ -97,13 +97,13 @@ def _time_to_pynn(
     config: ConversionConfig,
 ):
     return _scalar(
-        _array(value) * config.time_scale
+        _array(value)
     )
 
 
 def _voltage_to_mv(value):
     return _scalar(
-        _array(value) * 1000.0
+        _array(value)
     )
 
 
@@ -232,6 +232,10 @@ def _make_cubalif_cell(
             f"Supported types: {sorted(supported)}"
         )
 
+    #print(_cubalif_parameters(
+    #        node,
+    #        config,
+    #    ))
     return cell_type(
         **_cubalif_parameters(
             node,
@@ -439,6 +443,7 @@ def _convert_weight_node(
         receptor_type="excitatory",
         label=f"{name}:exc",
     )
+    #print(projection.get("weight", format="array"))
 
     if projection is not None:
         projections["exc"] = projection
@@ -447,10 +452,11 @@ def _convert_weight_node(
         config=config,
         pre=pre,
         post=post,
-        weights=negative,
+        weights=-negative,
         receptor_type="inhibitory",
         label=f"{name}:inh",
     )
+    #print(projection.get("weight", format="array"))
 
     if projection is not None:
         projections["inh"] = projection
@@ -544,7 +550,9 @@ def from_nir(
                 label=(
                     f"{config.population_prefix}{name}"
                 ),
+                initial_values={"v": 0.}
             )
+            population.record("v")
 
             network.populations[name] = population
 
@@ -701,7 +709,7 @@ def _event_to_spike_times(
             "the same shape."
         )
 
-    if np.any(idx < 0) or np.any(
+    if np.any(
         idx >= population_size
     ):
         raise ValueError(
@@ -718,10 +726,14 @@ def _event_to_spike_times(
         idx,
         time,
     ):
-        result[int(neuron)].append(
-            float(timestamp)
-            * config.time_scale
-        )
+        if timestamp <= 0.0001:
+            continue
+        if neuron != -1:
+            #print(timestamp)
+            result[int(neuron)].append(
+                float(timestamp)
+                * config.time_scale
+            )
 
     return result
 
@@ -818,7 +830,7 @@ def _node_data_to_spike_times(
     Prefer events because they map directly to SpikeSourceArray.
     """
 
-    event = node_data["spikes"].get_event(None)
+    event = node_data["spikes"].get_event(10000)
 
     return _event_to_spike_times(
         event,
@@ -894,6 +906,7 @@ def from_nir_data(
             network.config,
         )
 
+        #print(spike_times)
         population.set(
             spike_times=spike_times
         )
@@ -1046,64 +1059,157 @@ def to_nir_data(
     )
 
 
-import nir
-from pyNN import nest
+# ============================================================================
+# Batched NIRData -> PyNN -> NIRData
+# ============================================================================
 
+def _get_runtime(
+    network: PyNNNetwork,
+) -> float:
+    """
+    Current PyNN simulation time in NIR seconds.
+    """
+
+    return float(
+        network.config.pynn.get_current_time()
+        / network.config.time_scale
+    )
+
+
+def apply(
+    input_data,
+    network: PyNNNetwork,
+    runtime: float,
+):
+    """
+    Execute one NIRData batch entry.
+
+    Parameters
+    ----------
+    input_data:
+        Single-batch NIRData.
+
+    network:
+        Converted PyNN network.
+
+    runtime:
+        Simulation duration in NIR seconds.
+    """
+
+    # Set the SpikeSourceArray inputs.
+    from_nir_data(
+        input_data,
+        network,
+    )
+
+    # PyNN uses milliseconds.
+    network.config.pynn.run(
+        runtime * network.config.time_scale
+    )
+
+    return to_nir_data(
+        network
+    )
+
+
+import nir
+import torch
+import nirtorch
+
+nir_graph = nir.read("test1.nir")
+print(nir_graph)
+
+#nir_graph = nir.NIRGraph(
+#    nodes = {
+#        "input" : nir.Input(input_type=np.array([1])),
+#        "linear_ih" : nir.Linear(weight=-2 * np.ones((1,1)).T),
+#        "hidden_lif" : nir.CubaLIF(
+#            tau_mem=np.array([10.]),
+#            tau_syn=np.array([5.]),
+#            r=np.array([1]),
+#            v_leak=np.array([0]),
+#            v_reset=np.array([0]),
+#            v_threshold=np.array([1])
+#        ),
+#        "output" : nir.Output(output_type=np.array([1]))
+#    },
+#    edges = [
+#        ("input", "linear_ih"),
+#        ("linear_ih", "hidden_lif"),
+#        ("hidden_lif", "output")
+#    ]
+#)
+
+
+
+ds_test = torch.load("../braille_dataset/ds_test.pt")
+
+#from pyNN import nest
+from pyNN import neuron
 config = ConversionConfig(
     pynn=nest,
 )
 
-nest.setup(timestep=0.1, min_delay=0.1)
+#nir_data = NIRGraphData(
+#    nodes={"input": NIRNodeData({"spikes": EventData(idx=np.array([[0, 0, 0, 0, 0]]), time=np.array([[1e-4, 1e-3, 2e-3, 3e-3, 4e-3]]), n_neurons=1, t_max=20.)})})
+#
+#nest.setup(timestep=0.01, min_delay=0.01)
+#
+#network = from_nir(
+#    nir_graph,
+#    config,
+#)
+#
+#outputs = apply(nir_data, network, 20e-3)
+#print(outputs)
+#
+#from matplotlib import pyplot as plt
+#
+#samples = network.populations["hidden_lif"].get_data("v").segments[0].filter(name="v")[0]
+#plt.plot(samples.times, samples)
+#plt.savefig("test.pdf")
+#exit()
 
-nir_graph = nir.NIRGraph(
-    nodes = {
-        "input" : nir.Input(input_type=np.array([12])),
-        "linear_ih" : nir.Linear(weight=np.ones((12,40)).T),
-        "hidden_lif" : nir.CubaLIF(
-            tau_mem=np.array(40*[1]),
-            tau_syn=np.array(40*[1]),
-            r=np.array(40*[1]),
-            v_leak=np.array(40*[0]),
-            v_reset=np.array(40*[0]),
-            v_threshold=np.array(40*[1])
-        ),
-        "linear_hh" : nir.Linear(weight=np.ones((40,40))),
-        "linear_ho" : nir.Linear(weight=np.ones((40,7)).T),
-        "output_lif" : nir.CubaLIF(
-            tau_mem=np.array(7*[1]),
-            tau_syn=np.array(7*[1]),
-            r=np.array(7*[1]),
-            v_leak=np.array(7*[0]),
-            v_reset=np.array(7*[0]),
-            v_threshold=np.array(7*[1])
-        ),
-        "output" : nir.Output(output_type=np.array([7]))
-    },
-    edges = [
-        ("input", "linear_ih"),
-        ("linear_ih", "hidden_lif"),
-        ("hidden_lif", "linear_hh"),
-        ("linear_hh", "hidden_lif"),
-        ("hidden_lif", "linear_ho"),
-        ("linear_ho", "output_lif"),
-        ("output_lif", "output")
-    ]
-)
+#print(nir_graph)
 
-network = from_nir(
-    nir_graph,
-    config,
-)
+correct = []
+for i in range(len(ds_test)):
+    #print(ds_test[i][0])
+    #print(ds_test[i][0].shape)
+    nir_data = nirtorch.to_nir_data({"input": ds_test[i][0].unsqueeze(0)}, dt=1e-4, dimension_order=("batch", "time", "neuron"))
+    runtime = nir_data.nodes["input"].observables["spikes"].shape[1] * 1e-4
+    #print(runtime)
+    test_labels = np.asarray(ds_test[i][1])
+
+    nest.setup(timestep=0.001, min_delay=0.001)
+
+    network = from_nir(
+        nir_graph,
+        config,
+    )
+
+    #print(network.populations)
+    #print(network.projections)
+
+    outputs = apply(nir_data, network, runtime)
+    #print(outputs)
+    counts = [0 for j in range(7)]
+    for neuron in outputs.nodes["lif2"].observables["spikes"].idx:
+        counts[neuron] += 1
+    #print(counts)
+    print(np.argmax(counts), test_labels)
+    classification = np.argmax(counts)
+    correct.append(classification == test_labels)
+    #print(sum(correct) / (i + 1))
+
+    from matplotlib import pyplot as plt
+
+    samples = network.populations["lif1.lif"].get_data("v").segments[0].filter(name="v")[0]
+    plt.plot(samples.times, samples)
+    plt.savefig(f"test_{i}.pdf")
+    plt.clf()
 
 
-nir_data = NIRGraphData(
-    nodes={"input": NIRNodeData({"spikes": EventData(idx=np.array([[0, 1, 3, 5]]), time=np.array([[0.1, 0.2, 0.3, 0.4]]), n_neurons=12, t_max=20.)})})
 
-from_nir_data(
-    nir_data,
-    network
-)
-
-nest.run(20.0)
-
-outputs = to_nir_data(network)
+    nest.end()
+print(sum(correct) / len(ds_test))
